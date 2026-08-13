@@ -1,0 +1,993 @@
+#include <WiFi.h>
+#include <ArduinoJson.h>
+#include <Firebase_ESP_Client.h>
+#include "time.h"
+#include <ModbusMaster.h>
+#include <Preferences.h>
+#include <esp_task_wdt.h> // വാച്ച്ഡോഗ് ടൈമർ
+
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+
+// --- YOUR CREDENTIALS ---
+char ssid[] = "Kannan";
+char pass[] = "kannan123";
+#define API_KEY " "
+#define DATABASE_URL " "
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+bool signupOK = false;
+Preferences prefs;
+
+// --- HARDWARE PINS ---
+const int relay1_pumpMain = 32;
+const int relay2_valveMain = 4;
+const int relay3_flushIn = 33;
+const int relayMaster = 16; 
+const int irrZonePins[6] = {13, 14, 17, 18, 19, 21};
+const int relayFertPump = 22;
+const int fertZonePins[4] = {23, 25, 26, 27};
+
+// --- MODBUS PINS (L&T WL4400) ---
+#define RS485_RX_PIN 15
+#define RS485_TX_PIN 5
+
+ModbusMaster node;
+
+// --- SYSTEM STATE VARIABLES ---
+int manualIrrZone = 0; int manualFertZone = 0;
+time_t manualIrrStop = 0; time_t manualFertStop = 0;
+unsigned long ignoreFirebaseUntil = 0; 
+
+unsigned long wifiDisconnectTime = 0;
+bool wasDisconnected = false;
+bool ntpSyncPending = false;
+unsigned long lastNtpAttempt = 0;
+
+bool pendingClearIrr = false; bool pendingClearFert = false;
+int lastActiveIrrZone = -2; int lastActiveFertZone = -2;
+bool lastPump1Active = false; bool lastFertPumpActive = false;
+unsigned long lastPrefSave = 0;
+
+int pendingResumeZone = 0;
+long pendingResumeRemain = 0;
+bool autoResumeEnabled = false; 
+
+// --- BUNGEE OVERLAP VARIABLES ---
+int heldIrrZone = -1; 
+int heldFertZone = -1;
+
+// --- ADVANCED STRUCTURES ---
+struct FertConfig { int comp; int mins; uint8_t days; int startHour; int startMinute; };
+struct ZoneConfig { int waterMins; FertConfig ferts[4]; int fertCount; };
+struct StartTime { int hour; int minute; };
+struct Schedule { bool active; uint8_t days; StartTime starts[5]; int startCount; ZoneConfig zones[6]; };
+struct BackwashConfig { bool active; uint8_t days; int hour; int minute; int durationMins; };
+
+Schedule schedules[3];
+BackwashConfig bwConfig = {false, 0, 0, 0, 5};
+time_t irrSchedStart[6] = {0}; time_t irrSchedStop[6] = {0};
+time_t fertQueueStart[6][4] = {{0}};
+time_t fertQueueStop[6][4] = {{0}};
+int fertQueueComp[6][4] = {{0}};
+time_t bwStart = 0; time_t bwStop = 0;
+
+unsigned long pumpDemandStartTime = 0; bool pump1Active = false;
+unsigned long pumpRunStartTime = 0; 
+unsigned long fertDemandStartTime = 0; bool fertPumpActive = false;
+int lastCheckedMinute = -1;
+
+// 3 Phase Voltage and current limits
+float minV = 360.0, maxV = 450.0; float minA = 1.0, maxA = 50.0; bool protEnabled = false;
+float globalVRY = 0.0, globalVYB = 0.0, globalVBR = 0.0; 
+float globalVoltage = 415.0; float globalCurrent = 0.0;
+
+bool autoInterlockActive = false; int autoInterlockReason = 0;
+bool isEmergencyTripped = false; 
+bool lastEmergencyState = false; // ഫിക്സ്: ഫയർബേസ് ഇൻഫിനിറ്റ് ലൂപ്പ് തടയാനുള്ള ഗ്ലോബൽ ഫ്ലാഗ്
+
+unsigned long stableStartTime = 0; int motorRetryCount = 0;
+
+static int prevTickIrrZone = -1; static int prevTickFertZone = -1;
+static bool prevTickBwSafe = false;
+
+// --- HARDWARE CONTROL ---
+void controlRelay(int pin, bool turnOn) { 
+    if (turnOn) digitalWrite(pin, LOW); 
+    else digitalWrite(pin, HIGH); 
+}
+
+void engageInterlock(int reason) {
+    if (!autoInterlockActive || autoInterlockReason != reason) {
+        autoInterlockActive = true; autoInterlockReason = reason; stableStartTime = 0; 
+        Serial.print(F("[INTERLOCK] Hardware Paused! Reason Code: ")); Serial.println(reason);
+        
+        if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) { 
+            Firebase.RTDB.setInt(&fbdo, "/system/interlockReason", reason); 
+        }
+
+        if (!autoResumeEnabled) {
+            Serial.println(F("[INTERLOCK] Auto Resume OFF. Wiping active schedules & timers."));
+            manualIrrZone = 0; manualIrrStop = 0; pendingClearIrr = true;
+            manualFertZone = 0; manualFertStop = 0; pendingClearFert = true;
+            bwStart = 0; bwStop = 0;
+            
+            for(int i=0; i<6; i++) { 
+                irrSchedStart[i] = 0; irrSchedStop[i] = 0; 
+                for(int f=0; f<4; f++) { fertQueueStart[i][f] = 0; fertQueueStop[i][f] = 0; } 
+            }
+            
+            pendingResumeZone = 0; pendingResumeRemain = 0;
+            prefs.putInt("z", 0); prefs.putLong("r", 0); 
+            
+            if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+                Firebase.RTDB.setInt(&fbdo, "/system/manualIrrZone", 0);
+                Firebase.RTDB.setInt(&fbdo, "/system/manualIrrMins", 0);
+                Firebase.RTDB.setInt(&fbdo, "/system/pendingZone", 0);
+                Firebase.RTDB.setInt(&fbdo, "/system/pendingRemain", 0);
+            }
+        }
+    }
+}
+
+void releaseInterlock() {
+    if (autoInterlockActive) {
+        autoInterlockActive = false; autoInterlockReason = 0; stableStartTime = 0; pumpDemandStartTime = 0; 
+        Serial.println(F("[INTERLOCK] Power/Voltage is stable. Resuming Timers & Operations."));
+        if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+            Firebase.RTDB.setInt(&fbdo, "/system/interlockReason", 0);
+        }
+    }
+}
+
+void triggerEmergencyStop(int reasonCode) {
+    isEmergencyTripped = true; 
+    lastEmergencyState = true; // ഫിക്സ്: ഫയർബേസിൽ നിന്ന് റീഡ് ചെയ്ത് വീണ്ടും ട്രിഗർ ആകുന്നത് തടയുന്നു
+    autoInterlockActive = true; 
+    autoInterlockReason = reasonCode; 
+    
+    if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+        Firebase.RTDB.setInt(&fbdo, "/system/lastTripReason", reasonCode);
+        Firebase.RTDB.setBool(&fbdo, "/system/emergencyStop", true);
+    }
+    Serial.print(F("\n[!!! EMERGENCY TRIP !!!] Reason Code: ")); Serial.print(reasonCode); Serial.println(F(". System halted."));
+
+    manualIrrZone = 0; manualFertZone = 0; manualIrrStop = 0; manualFertStop = 0;
+    pendingClearIrr = false; pendingClearFert = false; bwStart = 0; bwStop = 0;
+    pump1Active = false; fertPumpActive = false; pumpDemandStartTime = 0; fertDemandStartTime = 0; motorRetryCount = 0;
+    
+    for(int i=0; i<6; i++) { 
+        irrSchedStart[i] = 0; irrSchedStop[i] = 0; 
+        for(int f=0; f<4; f++) { fertQueueStart[i][f] = 0; fertQueueStop[i][f] = 0; } 
+    }
+    prefs.putInt("z", 0); prefs.putLong("r", 0); 
+    if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+        Firebase.RTDB.setInt(&fbdo, "/system/pendingZone", 0);
+        Firebase.RTDB.setInt(&fbdo, "/system/pendingRemain", 0);
+    }
+}
+
+void loadScheduleIntoExecution(int sIndex) {
+  time_t now; time(&now); struct tm *timeinfo = localtime(&now);
+  int currentDayBitmask = (1 << timeinfo->tm_wday); time_t currentEpoch = now;
+  
+  Serial.print(F("[SCHEDULE] Slot ")); Serial.print(sIndex + 1); Serial.println(F(" execution initiated."));
+  
+  for(int i=0; i<6; i++) { 
+      irrSchedStart[i] = 0; irrSchedStop[i] = 0; 
+      for(int f=0; f<4; f++) { fertQueueStart[i][f] = 0; fertQueueStop[i][f] = 0; fertQueueComp[i][f] = 0; } 
+  }
+
+  for(int i=0; i<6; i++) {
+    if (schedules[sIndex].zones[i].waterMins > 0) {
+      irrSchedStart[i] = currentEpoch;
+      currentEpoch += (schedules[sIndex].zones[i].waterMins * 60); irrSchedStop[i] = currentEpoch;
+      time_t zoneStart = irrSchedStart[i]; struct tm *zTm = localtime(&zoneStart);
+      time_t zMidnight = zoneStart - (zTm->tm_hour * 3600) - (zTm->tm_min * 60) - zTm->tm_sec;
+      for(int f=0; f < schedules[sIndex].zones[i].fertCount; f++) {
+        FertConfig fc = schedules[sIndex].zones[i].ferts[f];
+        if ((fc.days & currentDayBitmask) != 0 && fc.mins > 0 && fc.comp > 0) {
+           time_t proposedStart = zMidnight + (fc.startHour * 3600) + (fc.startMinute * 60);
+           if (proposedStart < zoneStart && (proposedStart + 86400) <= irrSchedStop[i]) proposedStart += 86400;
+           time_t proposedStop = proposedStart + (fc.mins * 60);
+           if (proposedStart < irrSchedStart[i]) proposedStart = irrSchedStart[i];
+           if (proposedStop > irrSchedStop[i]) proposedStop = irrSchedStop[i];
+           if (proposedStop > proposedStart) { fertQueueStart[i][f] = proposedStart; fertQueueStop[i][f] = proposedStop; fertQueueComp[i][f] = fc.comp; }
+        }
+      }
+    }
+  }
+}
+
+void updateSystem() {
+  static time_t lastSysTime = 0;
+  time_t now; time(&now); if (now < 100000) return;
+
+  bool isScheduledRun = false;
+  for (int i = 0; i < 6; i++) { 
+      if (irrSchedStart[i] != 0 && irrSchedStop[i] != 0 && now >= irrSchedStart[i] && now < irrSchedStop[i]) { 
+          isScheduledRun = true; break; 
+      } 
+  }
+  bool isBackwashTime = (bwStart > 0 && bwStop > 0 && now >= bwStart && now < bwStop);
+
+  if (lastSysTime > 0) {
+      time_t shifted = now - lastSysTime;
+      if (shifted > 0 && shifted < 100) { 
+          if (autoInterlockActive) {
+              if (autoResumeEnabled) {
+                  if (manualIrrStop > 0) manualIrrStop += shifted;
+                  if (bwStart > 0) bwStart += shifted;
+                  if (bwStop > 0) bwStop += shifted;
+                  for(int i=0; i<6; i++) {
+                      if (irrSchedStart[i] > 0) irrSchedStart[i] += shifted;
+                      if (irrSchedStop[i] > 0) irrSchedStop[i] += shifted;
+                      for(int f=0; f<4; f++) { 
+                          if (fertQueueStart[i][f] > 0) fertQueueStart[i][f] += shifted; 
+                          if (fertQueueStop[i][f] > 0) fertQueueStop[i][f] += shifted; 
+                      }
+                  }
+              } else {
+                  if (manualIrrZone > 0) { manualIrrZone = 0; manualIrrStop = 0; pendingClearIrr = true; }
+                  if (manualFertZone > 0) { manualFertZone = 0; manualFertStop = 0; pendingClearFert = true; }
+                  bwStart = 0; bwStop = 0;
+                  for(int i=0; i<6; i++) {
+                      irrSchedStart[i] = 0; irrSchedStop[i] = 0;
+                      for(int f=0; f<4; f++) { fertQueueStart[i][f] = 0; fertQueueStop[i][f] = 0; }
+                  }
+              }
+          } else if (isScheduledRun || isBackwashTime) {
+              if (manualIrrZone > 0 && manualIrrStop > now) manualIrrStop += shifted;
+              if (manualFertZone > 0 && manualFertStop > now) manualFertStop += shifted;
+          }
+      }
+  }
+  lastSysTime = now;
+
+  if (now >= bwStop && bwStop > 0) { bwStart = 0; bwStop = 0; ignoreFirebaseUntil = millis() + 1500; isBackwashTime = false; }
+
+  if (manualIrrZone > 0 && manualIrrStop > 0 && now >= manualIrrStop) { 
+      manualIrrZone = 0; manualIrrStop = 0; pendingClearIrr = true; 
+      if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) { Firebase.RTDB.setInt(&fbdo, "/system/manualIrrZone", 0); Firebase.RTDB.setInt(&fbdo, "/system/manualIrrMins", 0); }
+  }
+  if (manualFertZone > 0 && manualFertStop > 0 && now >= manualFertStop) { 
+      manualFertZone = 0; manualFertStop = 0; pendingClearFert = true; 
+      if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) { Firebase.RTDB.setInt(&fbdo, "/system/manualFertZone", 0); Firebase.RTDB.setInt(&fbdo, "/system/manualFertMins", 0); }
+  }
+
+  if (pendingResumeZone > 0 && pendingResumeRemain > 0 && !isScheduledRun && !isBackwashTime) {
+      if (autoResumeEnabled) {
+          manualIrrZone = pendingResumeZone;
+          manualIrrStop = now + pendingResumeRemain;
+          Serial.print(F("[POWER] Recovery! Auto Resume ON. Resuming Zone ")); Serial.print(pendingResumeZone); Serial.print(F(" for ")); Serial.print(pendingResumeRemain); Serial.println(F(" seconds"));
+      } else {
+          Serial.println(F("[POWER] Old memory found, but Auto Resume is OFF. Memory wiped!"));
+      }
+      
+      pendingResumeZone = 0; pendingResumeRemain = 0;
+      prefs.putInt("z", 0); prefs.putLong("r", 0);
+      
+      if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+          Firebase.RTDB.setInt(&fbdo, "/system/pendingZone", 0);
+          Firebase.RTDB.setInt(&fbdo, "/system/pendingRemain", 0);
+      }
+  }
+
+  int activeIrrZone = -1;
+  time_t currentIrrStop = 0;
+
+  for (int i = 0; i < 6; i++) { 
+      if (irrSchedStart[i] != 0 && irrSchedStop[i] != 0 && now >= irrSchedStart[i] && now < irrSchedStop[i]) { 
+          activeIrrZone = i; currentIrrStop = irrSchedStop[i]; break; 
+      } 
+  }
+
+  if (!isScheduledRun && manualIrrZone > 0 && manualIrrZone <= 6) {
+      activeIrrZone = manualIrrZone - 1; currentIrrStop = manualIrrStop;
+  }
+  if (isBackwashTime) { activeIrrZone = -1; currentIrrStop = 0; }
+
+  if (activeIrrZone != -1 && currentIrrStop > 0) {
+      if (millis() - lastPrefSave > 60000) { 
+          lastPrefSave = millis();
+          long remain = currentIrrStop - now;
+          if (remain > 0) {
+              if (autoResumeEnabled) { 
+                  prefs.putInt("z", activeIrrZone + 1);
+                  prefs.putLong("r", remain);
+                  if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+                      Firebase.RTDB.setInt(&fbdo, "/system/pendingZone", activeIrrZone + 1);
+                      Firebase.RTDB.setInt(&fbdo, "/system/pendingRemain", remain);
+                  }
+              } else {
+                  prefs.putInt("z", 0);
+                  prefs.putLong("r", 0);
+              }
+          }
+      }
+  } else if (lastActiveIrrZone != -1 && activeIrrZone == -1) {
+      prefs.putInt("z", 0); prefs.putLong("r", 0); 
+      if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+          Firebase.RTDB.setInt(&fbdo, "/system/pendingZone", 0);
+          Firebase.RTDB.setInt(&fbdo, "/system/pendingRemain", 0);
+      }
+  }
+
+  int activeFertZone = -1;
+  time_t currentFertStop = 0;
+
+  if (activeIrrZone != -1) {
+      if (manualFertZone > 0 && manualFertZone <= 4 && !isScheduledRun) {
+          activeFertZone = manualFertZone - 1; 
+          currentFertStop = manualFertStop;
+      } else if (isScheduledRun) {
+          for(int f=0; f<4; f++) {
+            if (fertQueueStart[activeIrrZone][f] != 0 && fertQueueStop[activeIrrZone][f] != 0 && now >= fertQueueStart[activeIrrZone][f] && now < fertQueueStop[activeIrrZone][f]) {
+                int assignedComp = fertQueueComp[activeIrrZone][f];
+                if (assignedComp > 0 && assignedComp <= 4) { activeFertZone = assignedComp - 1; currentFertStop = fertQueueStop[activeIrrZone][f]; break; }
+            }
+          }
+      }
+  } else {
+      if (manualFertZone != 0 && !isScheduledRun && !isBackwashTime) { 
+          manualFertZone = 0; manualFertStop = 0; pendingClearFert = true; 
+          if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) { 
+              Firebase.RTDB.setInt(&fbdo, "/system/manualFertZone", 0); 
+              Firebase.RTDB.setInt(&fbdo, "/system/manualFertMins", 0); 
+          }
+      }
+  }
+
+  int hwIrrZone = activeIrrZone;
+  int hwFertZone = activeFertZone;
+  bool hwBwSafe = isBackwashTime;
+
+  if (autoInterlockActive) {
+      hwIrrZone = -1; hwFertZone = -1; hwBwSafe = false;
+  }
+
+  static unsigned long irrOverlapTimer = 0; bool isIrrOverlapping = false;
+  if (hwIrrZone != prevTickIrrZone) { 
+      if (prevTickIrrZone != -1) { 
+          heldIrrZone = prevTickIrrZone; irrOverlapTimer = millis(); 
+          Serial.print(F("[ZONE] Zone ")); Serial.print(prevTickIrrZone + 1); Serial.println(F(" valve CLOSED."));
+      }
+      if (hwIrrZone == -1 || prevTickIrrZone == -1) { pumpDemandStartTime = 0; pump1Active = false; }
+      if (hwIrrZone == -1) { fertDemandStartTime = 0; fertPumpActive = false; }
+      if (hwIrrZone != -1) { 
+          Serial.print(F("[ZONE] Zone ")); Serial.print(hwIrrZone + 1); Serial.println(F(" valve OPENED."));
+      }
+  }
+  
+  isIrrOverlapping = (heldIrrZone != -1 && (millis() - irrOverlapTimer < 3000)); 
+  if (!isIrrOverlapping) heldIrrZone = -1;
+
+  static unsigned long fertOverlapTimer = 0; bool isFertOverlapping = false;
+  if (hwFertZone != prevTickFertZone) {
+      if (prevTickFertZone != -1) { 
+          heldFertZone = prevTickFertZone; fertOverlapTimer = millis(); 
+          Serial.print(F("[FERT VALVE] Compartment ")); Serial.print(prevTickFertZone + 1); Serial.println(F(" Valve CLOSED."));
+      }
+      if (hwFertZone == -1 || prevTickFertZone == -1) { fertDemandStartTime = 0; fertPumpActive = false; }
+      if (hwFertZone != -1) { 
+          Serial.print(F("[FERT VALVE] Compartment ")); Serial.print(hwFertZone + 1); Serial.println(F(" Valve OPENED."));
+      }
+  }
+  
+  isFertOverlapping = (heldFertZone != -1 && (millis() - fertOverlapTimer < 3000));
+  if (!isFertOverlapping) heldFertZone = -1;
+
+  static unsigned long bwOverlapTimer = 0; 
+  static bool heldBwValves = false;
+
+  if (hwBwSafe != prevTickBwSafe) {
+      if (hwBwSafe == false && prevTickBwSafe == true) { heldBwValves = true; bwOverlapTimer = millis(); } 
+      else if (hwBwSafe == true) { heldBwValves = false; }
+  }
+  if (heldBwValves && (millis() - bwOverlapTimer >= 3000)) heldBwValves = false;
+
+  prevTickIrrZone = hwIrrZone; prevTickFertZone = hwFertZone; prevTickBwSafe = hwBwSafe;
+  
+  bool needsMainPump = (hwIrrZone != -1) || hwBwSafe;
+  if (needsMainPump) {
+    if (!pump1Active) { if (pumpDemandStartTime == 0) pumpDemandStartTime = millis(); if (millis() - pumpDemandStartTime >= 3000) { pump1Active = true; pumpRunStartTime = millis(); } }
+  } else { pump1Active = false; pumpDemandStartTime = 0; }
+
+  if (hwFertZone != -1 && pump1Active) { 
+      if (!fertPumpActive) { 
+          if (fertDemandStartTime == 0) fertDemandStartTime = millis(); 
+          if (millis() - fertDemandStartTime >= 3000) { fertPumpActive = true; } 
+      } 
+  } else { 
+      fertPumpActive = false; fertDemandStartTime = 0; 
+  }
+
+  bool finalPumpMain = pump1Active;
+  bool finalFertPump = fertPumpActive;
+  bool finalMainValve = false;
+  bool finalFlushIn = false;
+
+  if (autoInterlockActive) { finalPumpMain = false; finalFertPump = false; }
+
+  if (hwBwSafe || heldBwValves) {
+      finalMainValve = false; finalFlushIn = true;
+  } else {
+      finalMainValve = (hwIrrZone != -1 || heldIrrZone != -1);
+      finalFlushIn = false; 
+  }
+
+  controlRelay(relay1_pumpMain, finalPumpMain); 
+  controlRelay(relayFertPump, finalFertPump);
+  controlRelay(relay2_valveMain, finalMainValve); 
+  controlRelay(relay3_flushIn, finalFlushIn); 
+
+  for (int i = 0; i < 6; i++) {
+      bool on = (i == hwIrrZone) || (i == heldIrrZone); 
+      controlRelay(irrZonePins[i], on);
+  }
+  for (int i = 0; i < 4; i++) {
+      bool on = (i == hwFertZone) || (i == heldFertZone); 
+      controlRelay(fertZonePins[i], on);
+  }
+
+  if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) {
+    if (activeIrrZone != lastActiveIrrZone) { Firebase.RTDB.setInt(&fbdo, "/system/activeIrrZone", activeIrrZone != -1 ? activeIrrZone + 1 : 0); lastActiveIrrZone = activeIrrZone; }
+    if (activeFertZone != lastActiveFertZone) { Firebase.RTDB.setInt(&fbdo, "/system/activeFertZone", activeFertZone != -1 ? activeFertZone + 1 : 0); lastActiveFertZone = activeFertZone; }
+    
+    static time_t lastPushIrrStop = 0; if (currentIrrStop != lastPushIrrStop) { Firebase.RTDB.setInt(&fbdo, "/system/activeIrrStop", (int)currentIrrStop); lastPushIrrStop = currentIrrStop; }
+    static time_t lastPushFertStop = 0; if (currentFertStop != lastPushFertStop) { Firebase.RTDB.setInt(&fbdo, "/system/activeFertStop", (int)currentFertStop); lastPushFertStop = currentFertStop; }
+
+    if (pump1Active != lastPump1Active) { 
+        Firebase.RTDB.setBool(&fbdo, "/system/pump1Active", pump1Active); 
+        if (pump1Active) { Serial.println(F("[PUMP] Main Water Pump TURNED ON")); }
+        else { Serial.println(F("[PUMP] Main Water Pump TURNED OFF")); }
+        lastPump1Active = pump1Active; 
+    }
+    
+    if (fertPumpActive != lastFertPumpActive) { 
+        Firebase.RTDB.setBool(&fbdo, "/system/fertPumpActive", fertPumpActive); 
+        if (fertPumpActive) { Serial.println(F("[PUMP] Fertilizer Pump TURNED ON")); }
+        else { Serial.println(F("[PUMP] Fertilizer Pump TURNED OFF")); }
+        lastFertPumpActive = fertPumpActive; 
+    }
+    
+    static bool lastBwState = false; if (hwBwSafe != lastBwState) { Firebase.RTDB.setBool(&fbdo, "/system/isBackwashActive", hwBwSafe); lastBwState = hwBwSafe; }
+
+    static int lastIrrRem = -1;
+    static int lastFertRem = -1;
+    static unsigned long lastRemainPush = 0;
+    
+    if (millis() - lastRemainPush >= 5000) { 
+        lastRemainPush = millis();
+        int irrRem = (currentIrrStop > now) ? (currentIrrStop - now) : 0;
+        int fertRem = (currentFertStop > now) ? (currentFertStop - now) : 0;
+        
+        if (irrRem != lastIrrRem || fertRem != lastFertRem) {
+            Firebase.RTDB.setInt(&fbdo, "/system/activeIrrRemain", irrRem);
+            Firebase.RTDB.setInt(&fbdo, "/system/activeFertRemain", fertRem);
+            lastIrrRem = irrRem;
+            lastFertRem = fertRem;
+        }
+    }
+  }
+}
+
+void checkRecurringSchedules() {
+  time_t now; time(&now); if (now < 100000) return;
+  struct tm *timeinfo = localtime(&now);
+  if (timeinfo->tm_min != lastCheckedMinute) {
+    lastCheckedMinute = timeinfo->tm_min; int currentDay = timeinfo->tm_wday; int currentHour = timeinfo->tm_hour; int currentMinute = timeinfo->tm_min;
+    
+    for(int s=0; s<3; s++) { 
+        if (schedules[s].active && (schedules[s].days & (1 << currentDay))) { 
+            for(int st=0; st < schedules[s].startCount; st++) {
+                if (schedules[s].starts[st].hour == currentHour && schedules[s].starts[st].minute == currentMinute) { loadScheduleIntoExecution(s); }
+            }
+        } 
+    }
+
+    if (bwConfig.active && (bwConfig.days & (1 << currentDay))) { 
+        if (bwConfig.hour == currentHour && bwConfig.minute == currentMinute) { 
+            if (bwStart == 0) {
+                bwStart = now; bwStop = now + (bwConfig.durationMins * 60); 
+                Serial.println(F("[SCHEDULE] Auto-Backwash Initiated."));
+            }
+        } 
+    }
+  }
+}
+
+float convertRegistersToFloat(uint16_t reg1, uint16_t reg2) {
+    union { uint32_t u32; float f; } data;
+    data.u32 = ((uint32_t)reg2 << 16) | (uint32_t)reg1;
+    return data.f;
+}
+
+static bool readVoltageNext = true;
+static int modbusFailCount = 0;
+static bool isPowerOut = false;
+
+void readPowerMeterData() {
+    esp_task_wdt_reset(); 
+
+    if (!protEnabled && autoInterlockActive && !isEmergencyTripped && (autoInterlockReason == 6 || (autoInterlockReason >= 1 && autoInterlockReason <= 4))) {
+        releaseInterlock();
+    }
+
+    uint8_t result;
+
+    if (readVoltageNext) {
+        result = node.readHoldingRegisters(134, 6); 
+        
+        if (result == node.ku8MBSuccess) {
+            modbusFailCount = 0;
+            globalVRY = convertRegistersToFloat(node.getResponseBuffer(0), node.getResponseBuffer(1));
+            globalVYB = convertRegistersToFloat(node.getResponseBuffer(2), node.getResponseBuffer(3));
+            globalVBR = convertRegistersToFloat(node.getResponseBuffer(4), node.getResponseBuffer(5));
+
+            if (globalVRY < 50.0) globalVRY = 0.0;
+            if (globalVYB < 50.0) globalVYB = 0.0;
+            if (globalVBR < 50.0) globalVBR = 0.0;
+
+            globalVoltage = (globalVRY + globalVYB + globalVBR) / 3.0; 
+            
+            if (isPowerOut) {
+                isPowerOut = false;
+                Serial.println(F("[POWER] Power Restored!"));
+            }
+
+            bool phaseLost = (globalVRY == 0.0 || globalVYB == 0.0 || globalVBR == 0.0);
+            bool vGood = (globalVRY >= minV && globalVRY <= maxV) && 
+                         (globalVYB >= minV && globalVYB <= maxV) && 
+                         (globalVBR >= minV && globalVBR <= maxV);
+
+            if (protEnabled && phaseLost) { 
+                engageInterlock(6); 
+            } else if (protEnabled && !vGood) { 
+                engageInterlock(1); 
+            } else { 
+                if (autoInterlockActive && !isEmergencyTripped) {
+                    if (stableStartTime == 0) {
+                        stableStartTime = millis(); 
+                    } else if (millis() - stableStartTime >= 10000) { 
+                        releaseInterlock();
+                    }
+                }
+            }
+            
+        } else { 
+            globalVRY = -1.0; globalVYB = -1.0; globalVBR = -1.0; globalVoltage = -1.0; 
+            modbusFailCount++;
+            stableStartTime = 0; 
+            
+            if (modbusFailCount >= 3) {
+                if (!isPowerOut) {
+                    isPowerOut = true;
+                    Serial.println(F("[POWER] Connection to meter lost."));
+                }
+                if (!autoInterlockActive || autoInterlockReason != 5) {
+                    engageInterlock(5); 
+                }
+            }
+        }
+        readVoltageNext = false; 
+        
+    } else {
+        result = node.readHoldingRegisters(148, 2);
+        if (result == node.ku8MBSuccess) {
+            modbusFailCount = 0; 
+            globalCurrent = convertRegistersToFloat(node.getResponseBuffer(0), node.getResponseBuffer(1));
+            
+            if (isPowerOut) {
+                isPowerOut = false;
+                Serial.println(F("[POWER] Power Restored!"));
+            }
+
+            if (protEnabled && !autoInterlockActive && pump1Active && (millis() - pumpRunStartTime > 5000)) {
+                if (globalCurrent < 0) { 
+                    engageInterlock(4); 
+                } else if (globalCurrent < minA || globalCurrent > maxA) {
+                    int faultCode = (globalCurrent < minA) ? 2 : 3; 
+                    motorRetryCount++; 
+                    if (motorRetryCount >= 2) { 
+                        triggerEmergencyStop(faultCode); 
+                    } else { 
+                        engageInterlock(faultCode); 
+                    }
+                } else { 
+                    if (millis() - pumpRunStartTime > 25000 && motorRetryCount > 0) motorRetryCount = 0; 
+                }
+            }
+        } else { 
+            globalCurrent = -1.0; 
+            modbusFailCount++;
+            stableStartTime = 0; 
+            
+            if (modbusFailCount >= 3) {
+                if (!isPowerOut) {
+                    isPowerOut = true;
+                    Serial.println(F("[POWER] Connection to meter lost."));
+                }
+                if (!autoInterlockActive || autoInterlockReason != 5) {
+                    engageInterlock(5); 
+                }
+            }
+        }
+        readVoltageNext = true;
+
+        if(WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK) { 
+            Firebase.RTDB.setFloat(&fbdo, "/system/voltageRY", globalVRY);
+            Firebase.RTDB.setFloat(&fbdo, "/system/voltageYB", globalVYB);
+            Firebase.RTDB.setFloat(&fbdo, "/system/voltageBR", globalVBR);
+            Firebase.RTDB.setFloat(&fbdo, "/system/current", globalCurrent); 
+        }
+    }
+}
+
+int getJsonIntSafe(FirebaseJson &json, const char* pathArr, const char* pathObj, int defaultVal) {
+    FirebaseJsonData result; 
+    json.get(result, pathArr);
+    if (result.success) return result.intValue;
+    json.get(result, pathObj); 
+    if (result.success) return result.intValue; 
+    return defaultVal;
+}
+
+void readFastFirebaseData() {
+  if (Firebase.ready() && signupOK) {
+      esp_task_wdt_reset();
+
+      if (Firebase.RTDB.getJSON(&fbdo, "/system")) {
+          esp_task_wdt_reset();
+
+          FirebaseJson &json = fbdo.jsonObject(); FirebaseJsonData result;
+          
+          json.get(result, "motorConfig/minV"); if(result.success) minV = result.floatValue;
+          json.get(result, "motorConfig/maxV"); if(result.success) maxV = result.floatValue;
+          json.get(result, "motorConfig/minA"); if(result.success) minA = result.floatValue;
+          json.get(result, "motorConfig/maxA"); if(result.success) maxA = result.floatValue;
+          
+          json.get(result, "motorConfig/enabled"); 
+          if(result.success) {
+              protEnabled = result.boolValue;
+          }
+
+          json.get(result, "autoResumeEnabled"); if(result.success) autoResumeEnabled = result.boolValue;
+
+          // ഫിക്സ്: ഫയർബേസിൽ നിന്ന് എമർജൻസി റീഡ് ചെയ്ത് സ്റ്റക്ക് ആവാതിരിക്കാനുള്ള കോഡ്
+          bool incomingEmergency = false;
+          json.get(result, "emergencyStop");
+          if (result.success) incomingEmergency = result.boolValue;
+
+          if (incomingEmergency && !lastEmergencyState) {
+              if (!isEmergencyTripped) {
+                  triggerEmergencyStop(0); 
+                  Firebase.RTDB.setInt(&fbdo, "/system/manualIrrZone", 0); 
+                  Firebase.RTDB.setInt(&fbdo, "/system/manualFertZone", 0); 
+                  Firebase.RTDB.setBool(&fbdo, "/system/isBackwashActive", false); 
+                  ignoreFirebaseUntil = millis() + 1500;
+              }
+          } else if (!incomingEmergency && lastEmergencyState) {
+              isEmergencyTripped = false;
+              releaseInterlock();
+              motorRetryCount = 0; 
+          }
+          lastEmergencyState = incomingEmergency;
+
+          if (!isEmergencyTripped) {
+              int incomingIrrMins = 0; json.get(result, "manualIrrMins"); if (result.success) incomingIrrMins = result.intValue;
+              json.get(result, "manualIrrZone");
+              if(result.success) {
+                  int newIrrZone = result.intValue;
+                  if (pendingClearIrr) {
+                      if (newIrrZone != 0) { Firebase.RTDB.setInt(&fbdo, "/system/manualIrrZone", 0); Firebase.RTDB.setInt(&fbdo, "/system/manualIrrMins", 0); } else pendingClearIrr = false; 
+                  } else {
+                      if (newIrrZone != manualIrrZone) {
+                          if (autoInterlockActive && !autoResumeEnabled && newIrrZone > 0) {
+                              Firebase.RTDB.setInt(&fbdo, "/system/manualIrrZone", 0);
+                              Firebase.RTDB.setInt(&fbdo, "/system/manualIrrMins", 0);
+                          } else {
+                              manualIrrZone = newIrrZone;
+                              if (manualIrrZone > 0) { time_t now; time(&now); if (incomingIrrMins > 0) manualIrrStop = now + (incomingIrrMins * 60); else manualIrrStop = 0; } else manualIrrStop = 0; 
+                          }
+                      }
+                  }
+              }
+
+              int incomingFertMins = 0; json.get(result, "manualFertMins"); if (result.success) incomingFertMins = result.intValue;
+              json.get(result, "manualFertZone");
+              if(result.success) {
+                  int newFertZone = result.intValue;
+                  if (pendingClearFert) {
+                      if (newFertZone != 0) { Firebase.RTDB.setInt(&fbdo, "/system/manualFertZone", 0); Firebase.RTDB.setInt(&fbdo, "/system/manualFertMins", 0); } else pendingClearFert = false; 
+                  } else {
+                      if (newFertZone != manualFertZone) {
+                          if (autoInterlockActive && !autoResumeEnabled && newFertZone > 0) {
+                              Firebase.RTDB.setInt(&fbdo, "/system/manualFertZone", 0);
+                              Firebase.RTDB.setInt(&fbdo, "/system/manualFertMins", 0);
+                          } else {
+                              manualFertZone = newFertZone;
+                              if (manualFertZone > 0) { 
+                                  time_t now; time(&now); 
+                                  if (incomingFertMins > 0) manualFertStop = now + (incomingFertMins * 60); else manualFertStop = 0; 
+                              } else manualFertStop = 0; 
+                          }
+                      }
+                  }
+              }
+          }
+      }
+  }
+}
+
+void readSlowFirebaseData() {
+    if (Firebase.ready() && signupOK) {
+        esp_task_wdt_reset(); 
+
+        if (Firebase.RTDB.getJSON(&fbdo, "/schedules")) {
+            
+            esp_task_wdt_reset();
+
+            FirebaseJson &json = fbdo.jsonObject(); 
+            FirebaseJsonData result;
+
+            json.get(result, "backwash/active");
+            if(result.success) {
+                bwConfig.active = result.boolValue;
+                bwConfig.days = getJsonIntSafe(json, "backwash/days", "backwash/days", 0);
+                bwConfig.hour = getJsonIntSafe(json, "backwash/hour", "backwash/hour", 0); 
+                bwConfig.minute = getJsonIntSafe(json, "backwash/minute", "backwash/minute", 0);
+                bwConfig.durationMins = getJsonIntSafe(json, "backwash/durationMins", "backwash/durationMins", 5);
+            } else {
+                bwConfig.active = false;
+            }
+            
+            char pathArr[64];
+            char pathObj[64];
+            char sPath[32];
+
+            for(int s=0; s<3; s++) {
+                esp_task_wdt_reset(); 
+
+                snprintf(sPath, sizeof(sPath), "slot_%d/", s);
+                snprintf(pathObj, sizeof(pathObj), "%sactive", sPath);
+                json.get(result, pathObj);
+                
+                if(result.success) {
+                   schedules[s].active = result.boolValue;
+                   snprintf(pathObj, sizeof(pathObj), "%sdays", sPath);
+                   schedules[s].days = getJsonIntSafe(json, pathObj, pathObj, 0);
+                   
+                   int stCount = 0;
+                   for(int st=0; st<5; st++) {
+                       snprintf(pathArr, sizeof(pathArr), "%sstarts/[%d]/hour", sPath, st);
+                       snprintf(pathObj, sizeof(pathObj), "%sstarts/%d/hour", sPath, st);
+                       int h = getJsonIntSafe(json, pathArr, pathObj, -1);
+                       
+                       if (h != -1) { 
+                           schedules[s].starts[stCount].hour = h; 
+                           snprintf(pathArr, sizeof(pathArr), "%sstarts/[%d]/minute", sPath, st);
+                           snprintf(pathObj, sizeof(pathObj), "%sstarts/%d/minute", sPath, st);
+                           schedules[s].starts[stCount].minute = getJsonIntSafe(json, pathArr, pathObj, 0); 
+                           stCount++; 
+                       }
+                   }
+                   if(stCount == 0) {
+                       snprintf(pathObj, sizeof(pathObj), "%shour", sPath);
+                       int h = getJsonIntSafe(json, pathObj, pathObj, -1);
+                       if(h != -1) { 
+                           schedules[s].starts[0].hour = h; 
+                           snprintf(pathObj, sizeof(pathObj), "%sminute", sPath);
+                           schedules[s].starts[0].minute = getJsonIntSafe(json, pathObj, pathObj, 0); 
+                           stCount = 1; 
+                       }
+                   }
+                   schedules[s].startCount = stCount;
+
+                   for(int z=0; z<6; z++) {
+                     snprintf(pathArr, sizeof(pathArr), "%szones/[%d]/waterMins", sPath, z);
+                     snprintf(pathObj, sizeof(pathObj), "%szones/%d/waterMins", sPath, z);
+                     schedules[s].zones[z].waterMins = getJsonIntSafe(json, pathArr, pathObj, 0);
+                     if (schedules[s].zones[z].waterMins > 300) schedules[s].zones[z].waterMins = 300;
+                     
+                     int fCount = 0;
+                     for(int f=0; f<4; f++) {
+                        snprintf(pathArr, sizeof(pathArr), "%szones/[%d]/ferts/[%d]/comp", sPath, z, f);
+                        snprintf(pathObj, sizeof(pathObj), "%szones/%d/ferts/%d/comp", sPath, z, f);
+                        int compFound = getJsonIntSafe(json, pathArr, pathObj, 0);
+                        
+                        if(compFound > 0) {
+                           schedules[s].zones[z].ferts[fCount].comp = compFound;
+                           
+                           snprintf(pathArr, sizeof(pathArr), "%szones/[%d]/ferts/[%d]/mins", sPath, z, f);
+                           snprintf(pathObj, sizeof(pathObj), "%szones/%d/ferts/%d/mins", sPath, z, f);
+                           schedules[s].zones[z].ferts[fCount].mins = getJsonIntSafe(json, pathArr, pathObj, 0);
+                           
+                           snprintf(pathArr, sizeof(pathArr), "%szones/[%d]/ferts/[%d]/startHour", sPath, z, f);
+                           snprintf(pathObj, sizeof(pathObj), "%szones/%d/ferts/%d/startHour", sPath, z, f);
+                           schedules[s].zones[z].ferts[fCount].startHour = getJsonIntSafe(json, pathArr, pathObj, 0);
+                           
+                           snprintf(pathArr, sizeof(pathArr), "%szones/[%d]/ferts/[%d]/startMinute", sPath, z, f);
+                           snprintf(pathObj, sizeof(pathObj), "%szones/%d/ferts/%d/startMinute", sPath, z, f);
+                           schedules[s].zones[z].ferts[fCount].startMinute = getJsonIntSafe(json, pathArr, pathObj, 0);
+                           
+                           snprintf(pathArr, sizeof(pathArr), "%szones/[%d]/ferts/[%d]/days", sPath, z, f);
+                           snprintf(pathObj, sizeof(pathObj), "%szones/%d/ferts/%d/days", sPath, z, f);
+                           schedules[s].zones[z].ferts[fCount].days = getJsonIntSafe(json, pathArr, pathObj, 0);
+                           fCount++;
+                        }
+                     }
+                     schedules[s].zones[z].fertCount = fCount;
+                   }
+                } else schedules[s].active = false;
+            }
+        }
+    }
+}
+
+void sendHeartbeat() {
+  if (Firebase.ready() && signupOK) { 
+      time_t now; time(&now); 
+      if (now > 100000) { Firebase.RTDB.setInt(&fbdo, "/system/heartbeat", now); Firebase.RTDB.setInt(&fbdo, "/system/rssi", WiFi.RSSI()); }
+  }
+}
+
+bool isSystemBusy() {
+    if (pump1Active || fertPumpActive || heldIrrZone != -1 || heldFertZone != -1) return true;
+    if (bwStart > 0 && bwStop > 0) return true;
+    return false;
+}
+
+void maintainNetwork() {
+    if (WiFi.status() != WL_CONNECTED) {
+        if (!wasDisconnected) { 
+            wasDisconnected = true; 
+            wifiDisconnectTime = millis(); 
+            Serial.println(F("[NETWORK] WiFi Connection Lost!"));
+            WiFi.disconnect(); 
+        }
+        
+        if (isSystemBusy()) {
+            return; 
+        }
+
+        static unsigned long lastWifiRetry = 0;
+        if (millis() - lastWifiRetry > 30000) {
+            lastWifiRetry = millis();
+            Serial.println(F("[NETWORK] System Idle. Attempting to reconnect WiFi..."));
+            WiFi.disconnect(); 
+            WiFi.begin(ssid, pass);
+        }
+
+        return; 
+    } 
+    
+    if (wasDisconnected && WiFi.status() == WL_CONNECTED) {
+        wasDisconnected = false;
+        Serial.println(F("[NETWORK] WiFi Reconnected successfully!"));
+        configTime(19800, 0, "pool.ntp.org", "time.google.com");
+        ntpSyncPending = true;
+        lastNtpAttempt = millis();
+    }
+
+    if (ntpSyncPending) {
+        time_t now = time(nullptr);
+        if (now > 1600000000) {
+            ntpSyncPending = false;
+            Firebase.setSystemTime(now); 
+            Firebase.reconnectWiFi(true); 
+            Serial.println(F("[NETWORK] Time Synced & Firebase Reconnected."));
+        } else if (millis() - lastNtpAttempt > 15000) {
+            ntpSyncPending = false;
+            Serial.println(F("[NETWORK] NTP Sync Timeout after reconnect."));
+        }
+    }
+}
+
+void setup() {
+  Serial.begin(115200); delay(2000);
+  
+  esp_task_wdt_config_t wdt_config = {
+      .timeout_ms = 30000, 
+      .idle_core_mask = (1 << portNUM_PROCESSORS) - 1, 
+      .trigger_panic = true
+  };
+  esp_task_wdt_reconfigure(&wdt_config); 
+  esp_task_wdt_add(NULL); 
+  
+  Serial2.begin(9600, SERIAL_8E1, RS485_RX_PIN, RS485_TX_PIN);
+  node.begin(1, Serial2); 
+  
+  digitalWrite(relayMaster, LOW);
+  pinMode(relayMaster, OUTPUT);
+
+  int allPins[] = {relay1_pumpMain, relay2_valveMain, relay3_flushIn, relayFertPump, 13, 14, 17, 18, 19, 21, 23, 25, 26, 27};
+  for(int i = 0; i < 14; i++) { 
+      digitalWrite(allPins[i], HIGH); 
+      pinMode(allPins[i], OUTPUT); 
+  }
+
+  WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false); 
+  WiFi.begin(ssid, pass);
+  
+  int wifiAttempts = 0;
+  while (WiFi.status() != WL_CONNECTED && wifiAttempts < 60) { 
+      esp_task_wdt_reset(); 
+      Serial.print("."); delay(500); 
+      wifiAttempts++;
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+      WiFi.setSleep(false); WiFi.setTxPower(WIFI_POWER_19_5dBm);
+      configTime(19800, 0, "pool.ntp.org", "time.google.com");
+      
+      int timeAttempts = 0;
+      while (time(nullptr) < 100000 && timeAttempts < 40) { 
+          esp_task_wdt_reset(); 
+          delay(500); 
+          timeAttempts++;
+      } 
+  }
+
+  prefs.begin("irr_state", false);
+  pendingResumeZone = prefs.getInt("z", 0);
+  pendingResumeRemain = prefs.getLong("r", 0);
+  
+  config.api_key = API_KEY; config.database_url = DATABASE_URL;
+  if (Firebase.signUp(&config, &auth, "", "")) signupOK = true;
+  
+  fbdo.setBSSLBufferSize(4096, 1024); 
+  Firebase.setSystemTime(time(nullptr)); 
+
+  Firebase.begin(&config, &auth); Firebase.reconnectWiFi(true);
+  
+  int timeout = 0;
+  while (!Firebase.ready() && timeout < 20) { 
+      esp_task_wdt_reset(); 
+      delay(500); timeout++; 
+  }
+  
+  if (signupOK && Firebase.ready()) {
+     Serial.println(F("\n[SYSTEM] System Booted & Online"));
+     digitalWrite(relayMaster, HIGH); 
+     Serial.println(F("[RELAY] Master Relay ON")); 
+  }
+  readSlowFirebaseData();
+}
+
+unsigned long lastFastUpdate = 0; unsigned long lastSlowUpdate = 0; unsigned long lastHeartbeat = 0; unsigned long lastPzemRead = 0;
+
+void loop() {
+  esp_task_wdt_reset(); 
+  
+  unsigned long currentMillis = millis();
+  
+  updateSystem();
+  checkRecurringSchedules();
+  
+  if (currentMillis - lastPzemRead >= 1500) { 
+      lastPzemRead = currentMillis; 
+      readPowerMeterData(); 
+  }
+  
+  maintainNetwork();
+  
+  if (WiFi.status() != WL_CONNECTED) return;
+  
+  if (currentMillis - lastFastUpdate >= 3000 && currentMillis > ignoreFirebaseUntil) { 
+      lastFastUpdate = currentMillis; 
+      readFastFirebaseData(); 
+  }
+  
+  if (currentMillis - lastSlowUpdate >= 30000) { 
+      lastSlowUpdate = currentMillis; 
+      readSlowFirebaseData(); 
+  }
+  
+  if (currentMillis - lastHeartbeat >= 5000) { 
+      lastHeartbeat = currentMillis; 
+      sendHeartbeat(); 
+  }
+}
